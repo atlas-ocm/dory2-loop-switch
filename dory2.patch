@@ -1,0 +1,853 @@
+diff --git a/include/llama.h b/include/llama.h
+index 2fed5826ae50b1d6aa40c51a279ab412c665b734..28b887644e88126defc2eca6a5fe7fdc30344751 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -614,6 +614,7 @@ extern "C" {
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
++    LLAMA_API uint32_t llama_model_n_loops     (const struct llama_model * model);
+ 
+     // Get the model's RoPE frequency scaling factor
+     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
+@@ -1143,6 +1144,10 @@ extern "C" {
+     // Returns whether the context is currently using causal attention
+     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+ 
++    // Set the loop count for the next decode (0 resets to the loaded depth).
++    // Callers must clear or isolate sequence state when changing depth.
++    LLAMA_API void llama_set_n_loops(struct llama_context * ctx, uint32_t n_loops);
++
+     // Set abort callback
+     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1834aac00e81fe468443b008fd563bea911d2b46..033e7f694b2e76de9dba1b31329fc9573e62ff96 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -183,6 +183,7 @@ llama_context::llama_context(
+ 
+     t_start_us = model.t_start_us;
+     t_load_us  = model.t_load_us;
++    n_loops    = model.get_n_loops();
+ 
+     const auto & hparams = model.hparams;
+ 
+@@ -3400,6 +3401,7 @@ llm_graph_params llama_context::graph_params(
+         /*.w_scales    =*/ &model.w_scales,
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
++        /*.n_loops     =*/ n_loops,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
+     };
+@@ -5068,6 +5070,15 @@ bool llama_get_causal_attn(const llama_context * ctx) {
+     return ctx->get_causal_attn();
+ }
+ 
++void llama_context::set_n_loops(uint32_t value) {
++    const uint32_t loaded = model.get_n_loops();
++    n_loops = value > 0 && value <= loaded ? value : loaded;
++}
++
++void llama_set_n_loops(llama_context * ctx, uint32_t n_loops) {
++    ctx->set_n_loops(n_loops);
++}
++
+ void llama_synchronize(llama_context * ctx) {
+     ctx->synchronize();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 18d0c0059c73bcc86246875fb8cebfea7e12aa2c..9eb2c702e561bc6fbf9282f3f0a559e08b97ad25 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -140,6 +140,7 @@ struct llama_context {
+     bool supports_state_row() const;
+     void set_nextn_layer_offset(int32_t offset);
+     void set_causal_attn(bool value);
++    void set_n_loops(uint32_t value);
+ 
+     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
+ 
+@@ -542,4 +543,5 @@ private:
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
++    uint32_t n_loops = 0;         // active recurrent loop count (0 = non-looped model)
+ };
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 84e7e41ed1a1e89387d18b16a8c579523da728f6..182e932591a07fae423c368b9704c16ce09f867e 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -928,6 +928,7 @@ struct llm_graph_params {
+     }
+ 
+     uint32_t n_outputs;
++    uint32_t n_loops = 0;
+ 
+     llm_graph_cb cb;
+ 
+@@ -974,6 +975,10 @@ struct llm_graph_params {
+             return false;
+         }
+ 
++        if (n_loops != other.n_loops) {
++            return false;
++        }
++
+         if (!samplers_equal(samplers, other.samplers)) {
+             return false;
+         }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 5d6851c25c9af25c700c521a6525b8dae410b754..6aefe0e3b49406b096640c37eb45e4d23e3475c9 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3820,6 +3820,10 @@ int32_t llama_model_n_layer_swa(const llama_model * model) {
+     return n_layer_swa;
+ }
+ 
++uint32_t llama_model_n_loops(const llama_model * model) {
++    return model->get_n_loops();
++}
++
+ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
+     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
+     if (dflash == nullptr) {
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 5b7e76f84475e492c920b6d53af24570fc0c1cde..d1686f1857ffa26deb1e008cab9a4d80aefa24bd 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1041,6 +1041,7 @@ struct llama_model {
+     uint32_t n_gpu_layers() const;
+     virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
+     virtual int layer_to_physical(int il) const { return il; }
++    virtual uint32_t get_n_loops() const { return 0; }
+     llama_split_mode split_mode() const;
+     llama_load_mode  load_mode()  const;
+     bool no_alloc() const;
+diff --git a/src/models/dory2.cpp b/src/models/dory2.cpp
+index 5c2dac54614b2bcb94f3c60d69ab38e7ffb64ed5..0321bd915a8aca5472ccb82c139ebe5184462b5e 100644
+--- a/src/models/dory2.cpp
++++ b/src/models/dory2.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "llama-impl.h"
+ #include "llama-memory-recurrent.h"
+ 
+ #include <limits>
+@@ -181,10 +182,11 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+     auto * cur = build_inp_embd(model.tok_embd);
+     auto * out_ids = build_inp_out_ids();
+     auto * inp = build_inp_mem_hybrid();
+-    const float budget = float(std::min(model.n_loops, model.max_loops))/model.max_loops;
++    const uint32_t active_loops = params.n_loops ? params.n_loops : model.n_loops;
++    const float budget = float(std::min(active_loops, model.max_loops))/model.max_loops;
+     std::vector<ggml_tensor *> conditions;
+-    for (uint32_t k = 0; k < model.n_loops; ++k) {
+-        conditions.push_back(build_condition(float(k + 1)/model.n_loops, budget));
++    for (uint32_t k = 0; k < active_loops; ++k) {
++        conditions.push_back(build_condition(float(k + 1)/active_loops, budget));
+     }
+     auto * alpha = ggml_softplus(ctx0, model.state_alpha);
+     int il = 0;
+@@ -193,7 +195,7 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+     }
+     auto * input_h = cur;
+     auto * state = cur;
+-    for (uint32_t k = 0; k < model.n_loops; ++k) {
++    for (uint32_t k = 0; k < active_loops; ++k) {
+         auto * c = conditions[k];
+         auto * loop_input = ggml_add(ctx0, state, input_h);
+         cur = loop_input;
+@@ -214,6 +216,9 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
+         state = ggml_add(ctx0, state, ggml_mul(ctx0, ggml_sub(ctx0, new_state, state), gate));
+     }
+     cur = state;
++    LLAMA_LOG_DEBUG("dory2 graph: loops=%u tokens=%d\n", (uint32_t(il) - model.n_input)/model.n_recurrent, int(n_tokens));
++    // Output layers always live at the end of the virtual layer table (after model.n_loops).
++    il = int(model.n_input + model.n_recurrent * model.n_loops);
+     for (uint32_t i = 0; i < model.n_output; ++i) {
+         cur = build_layer(inp, cur, conditions.back(), il++);
+     }
+diff --git a/src/models/models.h b/src/models/models.h
+index bda67b85457486c3d29652aee0f78967c0c542fb..b944e3ea96e763d4da7456e5d37baaf3d0c28922 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -197,6 +197,7 @@ struct llama_model_dory2 : public llama_model_base {
+     uint32_t graph_nodes_per_tensor() const override { return 64; }
+     uint32_t n_layer_physical() const override { return pattern.size(); }
+     int layer_to_physical(int il) const override { return physical.at(il); }
++    uint32_t get_n_loops() const override { return n_loops; }
+ 
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd45688663378 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -385,8 +385,8 @@ struct server_slot {
+         return true;
+     }
+ 
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new) {
++        bool res = prompt_cache.load(prompt, tokens, lora_new, n_loops_new, ctx_tgt, ctx_dft, id, n_ctx);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+         }
+@@ -572,6 +572,7 @@ struct server_slot {
+ 
+         return task->type == other_slot.task->type
+             && inp_embd.size() == other_slot.inp_embd.size()
++            && prompt.n_loops == other_slot.prompt.n_loops
+             && are_lora_equal(lora, other_slot.lora);
+     }
+ 
+@@ -1916,8 +1917,9 @@ private:
+         slot.prompt_save(*prompt_cache);
+ 
+         const auto lora = get_task_lora(task);
++        const uint32_t target_n_loops = task.params.recurrent_depth;
+ 
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, target_n_loops)) {
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+@@ -1927,7 +1929,7 @@ private:
+ 
+                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, target_n_loops)) {
+                     slot.prompt_clear();
+                 }
+             }
+@@ -1990,6 +1992,12 @@ private:
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+         auto task_loras = get_task_lora(task);
++        const uint32_t target_n_loops = task.params.recurrent_depth;
++        if (slot.prompt.n_loops != target_n_loops) {
++            SLT_TRC(slot, "clearing cache for recurrent depth change: %u -> %u\n", slot.prompt.n_loops, target_n_loops);
++            slot.prompt_clear();
++            slot.prompt.n_loops = target_n_loops;
++        }
+ 
+         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
+         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
+@@ -3697,6 +3705,9 @@ private:
+             }
+ 
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
++            if (llama_model_n_loops(model_tgt)) {
++                llama_set_n_loops(ctx_tgt, slot_batched->prompt.n_loops);
++            }
+         }
+ 
+         int32_t off_next = 0;
+@@ -5333,6 +5344,7 @@ server_context_meta server_context::get_meta() const {
+         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
+         /* model_size              */ llama_model_size(impl->model_tgt),
+         /* model_ftype             */ ftype_name,
++        /* model_n_loops           */ llama_model_n_loops(impl->model_tgt),
+     };
+ }
+ 
+@@ -5403,6 +5415,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+     try {
+         std::vector<server_task> tasks;
+ 
++        uint32_t depth = meta->model_n_loops;
++        if (data.contains("recurrent_depth")) {
++            const auto & requested = data.at("recurrent_depth");
++            if (!depth) {
++                throw std::invalid_argument("recurrent_depth requires a looped model");
++            }
++            const int64_t value = requested.is_number_integer() ? requested.get<int64_t>() : 0;
++            if (value < 1 || value > depth) {
++                throw std::invalid_argument("recurrent_depth must be an integer from 1 to " + std::to_string(depth));
++            }
++            // Persistent state files do not carry a depth tag.
++            if (value != depth && (!params.cache_disk_path.empty() || !params.slot_save_path.empty())) {
++                throw std::invalid_argument("recurrent_depth switching requires disk and slot persistence to be disabled");
++            }
++            depth = uint32_t(value);
++        }
++
+         const auto & prompt = data.at("prompt");
+         // TODO: this log can become very long, put it behind a flag or think about a more compact format
+         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
+@@ -5451,6 +5480,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+                     meta->logit_bias_eog,
+                     data);
+ 
++            task.params.recurrent_depth = depth;
+             task.apply_chat_session(chat_session);
+ 
+             task.id_slot = json_value(data, "id_slot", -1);
+@@ -5783,6 +5813,12 @@ static json get_res_props(const server_context_meta & meta, const common_params
+         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+     };
+ 
++    if (meta.model_n_loops > 0 && params.cache_disk_path.empty() && params.slot_save_path.empty()) {
++        props["recurrent_depth"] = json {
++            {"default", meta.model_n_loops},
++            {"max",     meta.model_n_loops},
++        };
++    }
+     if (!params.server_connect_code.empty()) {
+         props["connect_code"] = params.server_connect_code;
+     }
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 4bd8cf30a8472799777e5d3ad7200f40b77e59ac..862c139a920b3a75e1034a655ff64f48b890bb43 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -59,6 +59,7 @@ struct server_context_meta {
+     uint64_t model_n_params;
+     uint64_t model_size;
+     std::string model_ftype;
++    uint32_t model_n_loops = 0;
+ };
+ 
+ using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e983de6f86e8d1053b0d8b7d132828b559f4..8ec21f1100c472c5781c6c0068c182d36986ee3f 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -70,6 +70,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+         ->set_hard_limits(0, INT32_MAX)
+         ->set_desc("Min chunk size to attempt reusing from the cache via KV shifting. See --cache-reuse arg"));
+ 
++    add((new field_num("recurrent_depth", params.recurrent_depth))
++        ->set_desc("Recurrent loop depth from 1 to the loaded count, omitted for the model default"));
++
+     // TODO: implement t_max_prompt_ms
+     // add((new field_num("t_max_prompt_ms", params.t_max_prompt_ms))
+ 
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index e0054266d276e9fe75135b33285119177a0602ff..7a31ace43a5a1baa0a2e9d1c00a6518bb75be076 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -666,7 +666,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end(); ++it) {
+         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (cur_lcp_len == (int) prompt.tokens.size() && it->prompt.n_loops == prompt.n_loops && are_lora_equal(it->prompt.lora, prompt.lora)) {
+             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+             return nullptr;
+         }
+@@ -691,7 +691,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+     for (auto it = states.begin(); it != states.end();) {
+         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+ 
+-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
++        if (len == (int) it->prompt.tokens.size() && it->prompt.n_loops == prompt.n_loops && are_lora_equal(it->prompt.lora, prompt.lora)) {
+             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+ 
+             it = states.erase(it);
+@@ -757,9 +757,9 @@ void server_prompt_cache::pop_oldest() {
+     states.pop_front();
+ }
+ 
+-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
+-    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
++std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new, int & lcp, float & f_keep_best) const {
++    // a prompt made with another lora config or recurrent depth is cleared before the new one starts, so it counts as empty
++    const bool is_empty = prompt.tokens.empty() || prompt.n_loops != n_loops_new || lora_should_clear_cache(prompt.lora, lora_new);
+ 
+     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+ 
+@@ -772,6 +772,11 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+ 
+     // find the most similar cached prompt, that would also preserve the most context
+     for (auto it = states.cbegin(); it != states.cend(); ++it) {
++        if (it->prompt.n_loops != n_loops_new) {
++            SRV_TRC("   - prompt with length %7zu, skipping, other recurrent depth (%u != %u)\n", it->prompt.tokens.size(), it->prompt.n_loops, n_loops_new);
++            continue;
++        }
++
+         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
+             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+             continue;
+@@ -800,20 +805,20 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+     return it_best;
+ }
+ 
+-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
++bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new, int32_t n_ctx_slot) const {
+     int lcp = 0;
+     float f_keep = -1.0f;
+-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
++    if (find_better(prompt, tokens_new, lora_new, n_loops_new, lcp, f_keep) != states.cend()) {
+         return true;
+     }
+ 
+     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+ }
+ 
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+     int lcp_best = 0;
+     float f_keep_best = -1.0f;
+-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
++    auto it_found = find_better(prompt, tokens_new, lora_new, n_loops_new, lcp_best, f_keep_best);
+ 
+     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
+         server_prompt_cache_state state;
+@@ -998,6 +1003,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+                 continue;
+             }
+ 
++            if (slot.prompt->n_loops != task.params.recurrent_depth) {
++                continue;
++            }
++
+             // the task would clear this slot, its state cannot be reused with another lora config
+             if (lora_should_clear_cache(slot.prompt->lora, lora)) {
+                 SLT_TRC(slot, "%s", " - skipping, other lora config\n");
+@@ -1059,7 +1068,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+ 
+     // the checks above only tell if the outgoing state is worth saving
+     // the cache can still hold a better start for this task, so ask it
+-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
++    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, task.params.recurrent_depth, ret->n_ctx);
+ 
+     return { ret->id, update_cache };
+ }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index ce379e06c516d18b27ed6a97012136d89fe6f5bc..fa1f7681fde2dd155fb492645ec1397320e7b18c 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -31,6 +31,9 @@ struct server_prompt {
+     // TODO: slot files do not store it
+     std::vector<common_adapter_lora_info> lora;
+ 
++    // active recurrent loop count that the tokens were processed with (0 = non-looped model)
++    uint32_t n_loops = 0;
++
+     // tokens before the first user message (the system prompt), -1 if not known
+     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
+     int32_t n_system = -1;
+@@ -52,6 +55,7 @@ struct server_prompt {
+             tokens.clone(),
+             checkpoints,
+             lora,
++            n_loops,
+             n_system,
+             last_user_pos,
+         };
+@@ -192,14 +196,14 @@ struct server_prompt_cache {
+     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
+     // lcp: the common prefix of that state with `tokens_new`
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
++    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new, int & lcp, float & f_keep_best) const;
+ 
+     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
+-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
++    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new, int32_t n_ctx_slot) const;
+ 
+     // restore the result of find_better into the slot `id_slot`
+     // n_ctx_slot: longer prompts are not loaded from the disk
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, uint32_t n_loops_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+ 
+     void update();
+ 
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index e72d4067660f8dbbd0e32aa1c7f39f802ac4120c..e98863632af979a5ecc780918d63ce198a5adb81 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -84,6 +84,7 @@ json task_params::to_json(bool only_metrics) const {
+             {"post_sampling_probs",       post_sampling_probs},
+             {"backend_sampling",          sampling.backend_sampling},
+             {"lora",                      lora},
++            {"recurrent_depth",           recurrent_depth},
+         };
+     }
+ 
+@@ -143,6 +144,7 @@ json task_params::to_json(bool only_metrics) const {
+         {"post_sampling_probs",       post_sampling_probs},
+         {"backend_sampling",          sampling.backend_sampling},
+         {"lora",                      lora},
++        {"recurrent_depth",           recurrent_depth},
+     };
+ }
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 76ef70b690882378da587fd63e692964ac94b8ee..67a55aee590cd5593f4bf3dce9523f628d9941a2 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -94,6 +94,8 @@ struct task_params {
+ 
+     int32_t n_cache_reuse = 0; // min chunk size to attempt reusing from the cache via KV shifting (0 = disabled)
+ 
++    uint32_t recurrent_depth = 0; // active recurrent loops for looped models (0 = model default)
++
+     int64_t t_max_prompt_ms  = -1; // TODO: implement
+     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
+ 
+diff --git a/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActionRecurrentDepth.svelte b/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActionRecurrentDepth.svelte
+new file mode 100644
+index 0000000000000000000000000000000000000000..acf65d0ab00bd021536f2529a7941632bbb1b1e9
+--- /dev/null
++++ b/ui/apps/chat/src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActionRecurrentDepth.svelte
+@@ -0,0 +1,132 @@
++<script lang="ts">
++	import { Button } from '@ggml-org/llama-ui/ui/button';
++	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
++	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
++	import { Check, Layers } from '@lucide/svelte';
++	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
++	import { conversationsStore, deviceStore, modelsStore, serverStore } from '#lib/stores/index.ts';
++
++	let isOpen = $state(false);
++	let isMobile = $derived(deviceStore.isMobile);
++
++	const depthCap = $derived.by(() => {
++		void modelsStore.loadedModelIds;
++		void modelsStore.props.cacheVersion;
++
++		if (serverStore.isRouterMode) {
++			return modelsStore.props.getRecurrentDepth(modelsStore.selectedModelName ?? undefined);
++		}
++
++		return modelsStore.props.recurrentDepth;
++	});
++
++	const levels = $derived.by(() => {
++		if (!depthCap || depthCap.max < 1) return [];
++		return Array.from({ length: depthCap.max }, (_, idx) => idx + 1);
++	});
++
++	const currentDepth = $derived.by(() => {
++		if (!depthCap) return undefined;
++		const saved = conversationsStore.preferences.getRecurrentDepth();
++		if (saved !== undefined && saved >= 1 && saved <= depthCap.max) {
++			return saved;
++		}
++		return depthCap.default;
++	});
++
++	function select(depth: number): void {
++		conversationsStore.preferences.setRecurrentDepth(depth);
++		isOpen = false;
++	}
++
++	function formatLabel(depth: number): string {
++		return depth === 1 ? '1 loop' : `${depth} loops`;
++	}
++</script>
++
++{#if depthCap && levels.length > 0 && currentDepth !== undefined}
++	{#if isMobile}
++		<Button
++			aria-label="Recurrent depth"
++			class="h-auto gap-1 rounded-sm bg-transparent! px-1.75! py-1 text-caption backdrop-blur-none! max-md:h-8"
++			onclick={() => (isOpen = true)}
++			variant="ghost"
++		>
++			<span class="flex items-center gap-0.75">
++				<Layers class="size-3.25 max-md:size-icon-md shrink-0" />
++				<span>{formatLabel(currentDepth)}</span>
++			</span>
++		</Button>
++
++		<Drawer.Root bind:open={isOpen}>
++			<Drawer.Content>
++				<Drawer.Header>
++					<Drawer.Title>Recurrent Depth</Drawer.Title>
++				</Drawer.Header>
++
++				<div class="flex flex-col px-2 pb-4">
++					{#each levels as depth (depth)}
++						<button
++							aria-pressed={currentDepth === depth}
++							class="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-md px-3 text-left text-body-sm transition-colors hover:bg-accent"
++							onclick={() => select(depth)}
++							type="button"
++						>
++							{#if currentDepth === depth}
++								<Check class="{ICON_CLASS_DEFAULT} shrink-0 text-foreground" />
++							{:else}
++								<div class="{ICON_CLASS_DEFAULT} shrink-0"></div>
++							{/if}
++
++							<span class="min-w-0 flex-1 truncate">{formatLabel(depth)}</span>
++
++							{#if depth === depthCap.default}
++								<span class="shrink-0 text-caption text-muted-foreground opacity-60">
++									Model default
++								</span>
++							{/if}
++						</button>
++					{/each}
++				</div>
++			</Drawer.Content>
++		</Drawer.Root>
++	{:else}
++		<DropdownMenu.Root>
++			<DropdownMenu.Trigger>
++				{#snippet child({ props })}
++					<Button
++						{...props}
++						aria-label="Recurrent depth"
++						class="-mr-px h-6 min-w-6 gap-1 rounded-sm bg-transparent px-1.75! py-0 text-caption backdrop-blur-none! hover:bg-muted-foreground/15 data-[state=open]:bg-muted-foreground/15"
++						variant="ghost"
++					>
++						<span class="flex items-center gap-0.75">
++							<Layers class="size-3.25 max-md:size-icon-md shrink-0" />
++							<span>{formatLabel(currentDepth)}</span>
++						</span>
++					</Button>
++				{/snippet}
++			</DropdownMenu.Trigger>
++
++			<DropdownMenu.Content align="end" class="min-w-48">
++				{#each levels as depth (depth)}
++					<DropdownMenu.Item class="gap-3" onSelect={() => select(depth)}>
++						{#if currentDepth === depth}
++							<Check class="{ICON_CLASS_DEFAULT} shrink-0 text-foreground" />
++						{:else}
++							<div class="{ICON_CLASS_DEFAULT} shrink-0"></div>
++						{/if}
++
++						<span class="min-w-0 flex-1 truncate">{formatLabel(depth)}</span>
++
++						{#if depth === depthCap.default}
++							<span class="shrink-0 text-caption text-muted-foreground opacity-60">
++								Default
++							</span>
++						{/if}
++					</DropdownMenu.Item>
++				{/each}
++			</DropdownMenu.Content>
++		</DropdownMenu.Root>
++	{/if}
++{/if}
+diff --git a/ui/apps/chat/src/lib/components/app/chat/index.ts b/ui/apps/chat/src/lib/components/app/chat/index.ts
+index 98f6983425b766025d78a1510325cb28e44fe54e..3252b5522aee10275816ddab80b9bb1478136b0a 100644
+--- a/ui/apps/chat/src/lib/components/app/chat/index.ts
++++ b/ui/apps/chat/src/lib/components/app/chat/index.ts
+@@ -202,6 +202,7 @@ export { default as ChatFormActionSubmit } from './ChatForm/ChatFormActions/Chat
+  * Exposes an `open` method for programmatically opening the selector.
+  */
+ export { default as ChatFormActionReasoning } from './ChatForm/ChatFormActions/ChatFormActionReasoning.svelte';
++export { default as ChatFormActionRecurrentDepth } from './ChatForm/ChatFormActions/ChatFormActionRecurrentDepth.svelte';
+ 
+ /** The tool permission mode under the composer: its name, opening a menu of the modes. */
+ export { default as ChatFormPermissionMode } from './ChatForm/ChatFormPermissionMode/ChatFormPermissionMode.svelte';
+diff --git a/ui/apps/chat/src/lib/components/app/models/ModelsSelector/ModelsSelector.svelte b/ui/apps/chat/src/lib/components/app/models/ModelsSelector/ModelsSelector.svelte
+index b5176a27832383d843a7ae2f02e67fae51b84492..58bb7107989b930eca199c39efd5f716a4690878 100644
+--- a/ui/apps/chat/src/lib/components/app/models/ModelsSelector/ModelsSelector.svelte
++++ b/ui/apps/chat/src/lib/components/app/models/ModelsSelector/ModelsSelector.svelte
+@@ -6,6 +6,7 @@
+ 	import { Loader2 } from '@lucide/svelte';
+ 	import {
+ 		ChatFormActionReasoning,
++		ChatFormActionRecurrentDepth,
+ 		ModelId,
+ 		ModelsSelectorDropdown,
+ 		ModelsSelectorSheet
+@@ -460,3 +461,4 @@
+ 		<ChatFormActionReasoning />
+ 	{/if}
+ {/if}
++<ChatFormActionRecurrentDepth />
+diff --git a/ui/apps/chat/src/lib/services/chat.service.ts b/ui/apps/chat/src/lib/services/chat.service.ts
+index 80a8363da6d1bc59bbb4c7f0c56082465cdfcbc6..90874ebc016267600a4d632e7c6942f77cdf06ef 100644
+--- a/ui/apps/chat/src/lib/services/chat.service.ts
++++ b/ui/apps/chat/src/lib/services/chat.service.ts
+@@ -1177,6 +1177,7 @@ export class ChatService {
+ 			onToolCallChunk,
+ 			presence_penalty,
+ 			reasoningEffort,
++			recurrentDepth,
+ 			// Penalty parameters
+ 			repeat_last_n,
+ 			repeat_penalty,
+@@ -1276,6 +1277,10 @@ export class ChatService {
+ 			requestBody.thinking_budget_tokens = thinkingBudgetTokens;
+ 		}
+ 
++		if (typeof recurrentDepth === 'number' && recurrentDepth > 0) {
++			requestBody.recurrent_depth = recurrentDepth;
++		}
++
+ 		// arms the budget sampler so reasoning can be ended at runtime via the control endpoint
+ 		requestBody.reasoning_control = true;
+ 
+diff --git a/ui/apps/chat/src/lib/stores/chat/index.svelte.ts b/ui/apps/chat/src/lib/stores/chat/index.svelte.ts
+index 5251c7e4279171543de25344327a07492da6274e..a524522b963dcde24d5dd121ae6230d5e71d85c7 100644
+--- a/ui/apps/chat/src/lib/stores/chat/index.svelte.ts
++++ b/ui/apps/chat/src/lib/stores/chat/index.svelte.ts
+@@ -470,6 +470,15 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
+ 			apiOptions.thinkingBudgetTokens = budgetTokens;
+ 		}
+ 
++		const recurrentCap = modelsStore.props.getRecurrentDepth(modelId || undefined);
++		if (recurrentCap) {
++			const selectedDepth = conversationsStore.preferences.getRecurrentDepth();
++			apiOptions.recurrentDepth =
++				selectedDepth !== undefined && selectedDepth >= 1 && selectedDepth <= recurrentCap.max
++					? selectedDepth
++					: recurrentCap.default;
++		}
++
+ 		if (hasValue(currentConfig.temperature))
+ 			apiOptions.temperature = Number(currentConfig.temperature);
+ 
+diff --git a/ui/apps/chat/src/lib/stores/conversations/index.svelte.ts b/ui/apps/chat/src/lib/stores/conversations/index.svelte.ts
+index 52207f3ca05f03fc0a5f681198ee2f2752747690..22ed1e66954b79699d1106da51a581773737579d 100644
+--- a/ui/apps/chat/src/lib/stores/conversations/index.svelte.ts
++++ b/ui/apps/chat/src/lib/stores/conversations/index.svelte.ts
+@@ -332,6 +332,7 @@ class ConversationsStore implements ConversationsPreferencesHost {
+ 			cwd: this.preferences.pendingCwd ?? undefined,
+ 			groupId: this.preferences.pendingGroupId ?? undefined,
+ 			reasoningEffort: this.preferences.pendingReasoningEffort,
++			recurrentDepth: this.preferences.pendingRecurrentDepth,
+ 			...this.preferences.getToolPolicySnapshot()
+ 		});
+ 
+diff --git a/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts b/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
+index 1b6cc95b57906d0bdb0811c11b982ffe7d004698..b236ea388311ffd7cbe6a5ddbb4f9261129768be 100644
+--- a/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
++++ b/ui/apps/chat/src/lib/stores/conversations/preferences.svelte.ts
+@@ -97,6 +97,9 @@ export class ConversationPreferences {
+ 	/** Global (non-conversation-specific) reasoning effort default */
+ 	pendingReasoningEffort = $state<ReasoningEffort>(loadReasoningEffortDefault());
+ 
++	/** Pending recurrent depth before a conversation exists (undefined = model default) */
++	pendingRecurrentDepth = $state<number | undefined>(undefined);
++
+ 	/** Tool changes waiting for the user to accept a full re-prefill, applied in order. */
+ 	pendingToolChanges = $state<Array<() => Promise<void>>>([]);
+ 
+@@ -176,6 +179,14 @@ export class ConversationPreferences {
+ 		return this.pendingReasoningEffort;
+ 	}
+ 
++	getRecurrentDepth(): number | undefined {
++		if (this.host.activeConversation) {
++			return this.host.activeConversation.recurrentDepth;
++		}
++
++		return this.pendingRecurrentDepth;
++	}
++
+ 	/** Defaults snapshot for seeding a newly created conversation. */
+ 	getToolPolicySnapshot(): { disabledTools?: string[]; disabledToolCategories?: ToolSource[] } {
+ 		const disabledTools = [...toolsStore.disabledTools];
+@@ -239,6 +250,7 @@ export class ConversationPreferences {
+ 	/** Reload persisted defaults, e.g. when the active conversation is cleared. */
+ 	resetPending(): void {
+ 		this.pendingReasoningEffort = loadReasoningEffortDefault();
++		this.pendingRecurrentDepth = undefined;
+ 		this.pendingCwd = null;
+ 	}
+ 
+@@ -299,6 +311,21 @@ export class ConversationPreferences {
+ 		});
+ 	}
+ 
++	async setRecurrentDepth(depth: number | undefined): Promise<void> {
++		if (!this.host.activeConversation) {
++			this.pendingRecurrentDepth = depth;
++			return;
++		}
++
++		this.host.applyConversationUpdate(this.host.activeConversation.id, {
++			recurrentDepth: depth
++		});
++
++		await DatabaseService.updateConversation(this.host.activeConversation.id, {
++			recurrentDepth: depth
++		});
++	}
++
+ 	// Reasoning Effort
+ 
+ 	async toggleCategory(source: ToolSource): Promise<void> {
+diff --git a/ui/apps/chat/src/lib/stores/models/props.svelte.ts b/ui/apps/chat/src/lib/stores/models/props.svelte.ts
+index d7c89c438624a71491bb8e5a027b92a8a75ed4d7..b2c2c736f255d6192fc23fd7d8c41fa78e39258b 100644
+--- a/ui/apps/chat/src/lib/stores/models/props.svelte.ts
++++ b/ui/apps/chat/src/lib/stores/models/props.svelte.ts
+@@ -117,6 +117,27 @@ export class ModelPropsManager {
+ 		return detectThinkingSupport(props?.chat_template ?? '');
+ 	}
+ 
++	/**
++	 * Recurrent depth capability for looped models (e.g. Dory2.0), or null if unsupported.
++	 */
++	get recurrentDepth(): { default: number; max: number } | null {
++		return this.getRecurrentDepth(this.host.selectedModelName ?? undefined);
++	}
++
++	getRecurrentDepth(modelId?: string): { default: number; max: number } | null {
++		if (!serverStore.isRouterMode) {
++			return serverStore.props?.recurrent_depth ?? null;
++		}
++
++		if (!modelId) return null;
++
++		if (!this.cache.get(modelId)) {
++			this.fetchModelProps(modelId);
++		}
++
++		return this.getModelProps(modelId)?.recurrent_depth ?? null;
++	}
++
+ 	constructor(private host: ModelPropsHost) {}
+ 
+ 	/** Fetch modalities for all loaded models from /props endpoint. */
+diff --git a/ui/apps/chat/src/lib/types/api.d.ts b/ui/apps/chat/src/lib/types/api.d.ts
+index a40ecee493d7fa8358e80bce9fb77e1bfbf86662..4bca4cf98f7ebdbff6823bf7722393a56e405777 100644
+--- a/ui/apps/chat/src/lib/types/api.d.ts
++++ b/ui/apps/chat/src/lib/types/api.d.ts
+@@ -305,6 +305,10 @@ export interface ApiLlamaCppServerProps {
+ 	webui_settings?: Record<string, string | number | boolean>;
+ 	ui_settings?: Record<string, string | number | boolean>;
+ 	cors_proxy_enabled?: boolean;
++	recurrent_depth?: {
++		default: number;
++		max: number;
++	};
+ }
+ 
+ export interface ApiChatCompletionRequest {
+@@ -323,6 +327,7 @@ export interface ApiChatCompletionRequest {
+ 	// Reasoning parameters
+ 	reasoning_format?: string;
+ 	reasoning_effort?: string;
++	recurrent_depth?: number;
+ 	// Generation parameters
+ 	temperature?: number;
+ 	max_tokens?: number;
+diff --git a/ui/apps/chat/src/lib/types/database.d.ts b/ui/apps/chat/src/lib/types/database.d.ts
+index 9d25e960a5b0725ec0670044bec3594aa3cc868d..b2612e10cb80adb4a4698da1e726104480286cec 100644
+--- a/ui/apps/chat/src/lib/types/database.d.ts
++++ b/ui/apps/chat/src/lib/types/database.d.ts
+@@ -22,6 +22,7 @@ export interface DatabaseConversation {
+ 	mcpServerOverrides?: McpServerOverride[];
+ 	thinkingEnabled?: boolean;
+ 	reasoningEffort?: ReasoningEffort;
++	recurrentDepth?: number;
+ 	cwd?: string;
+ 	/** Tool keys disabled for this conversation, incl. server-scoped MCP group keys (`mcp:<serverId>`) */
+ 	disabledTools?: string[];
+diff --git a/ui/apps/chat/src/lib/types/settings.d.ts b/ui/apps/chat/src/lib/types/settings.d.ts
+index cb296fe945dc3f47bc88dcd5d41c31c3a4881040..a946f3e5d984e71c3f5e4959dc0bc95214c9b62a 100644
+--- a/ui/apps/chat/src/lib/types/settings.d.ts
++++ b/ui/apps/chat/src/lib/types/settings.d.ts
+@@ -112,6 +112,7 @@ export interface SettingsChatServiceOptions {
+ 	enableThinking?: boolean;
+ 	// Reasoning effort level the chat template honors, sent as reasoning_effort
+ 	reasoningEffort?: ReasoningEffort;
++	recurrentDepth?: number;
+ 	// Token budget for thinking, sent as thinking_budget_tokens
+ 	thinkingBudgetTokens?: number;
+ 	tools?: OpenAIToolDefinition[];
