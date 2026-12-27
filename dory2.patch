@@ -182,7 +182,7 @@ index bda67b85457486c3d29652aee0f78967c0c542fb..b944e3ea96e763d4da7456e5d37baaf3
      void load_arch_hparams(llama_model_loader & ml) override;
      void load_arch_tensors(llama_model_loader & ml) override;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd45688663378 100644
+index 224986edb1779f41caf91ddbd1263edf31e7a0ff..dc2e8dad04d5f54066f643efd9e050c8270ca172 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -385,8 +385,8 @@ struct server_slot {
@@ -237,7 +237,14 @@ index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd456
  
          // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
          if (!are_lora_equal(task_loras, slot.prompt.lora)) {
-@@ -3697,6 +3705,9 @@ private:
+@@ -3383,4 +3391,6 @@ private:
+                         slot->prompt.clear();
+                         slot->prompt.tokens = std::move(restored);
++                        // The native sequence reader validated the KV and recurrent layer counts.
++                        slot->prompt.n_loops = llama_model_n_loops(model_tgt);
+                     } catch (const std::exception & err) {
+                         slot->prompt_clear();
+@@ -3697,6 +3707,9 @@ private:
              }
  
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
@@ -247,7 +254,7 @@ index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd456
          }
  
          int32_t off_next = 0;
-@@ -5333,6 +5344,7 @@ server_context_meta server_context::get_meta() const {
+@@ -5333,6 +5346,7 @@ server_context_meta server_context::get_meta() const {
          /* model_n_params          */ llama_model_n_params(impl->model_tgt),
          /* model_size              */ llama_model_size(impl->model_tgt),
          /* model_ftype             */ ftype_name,
@@ -255,7 +262,7 @@ index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd456
      };
  }
  
-@@ -5403,6 +5415,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5403,6 +5417,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
      try {
          std::vector<server_task> tasks;
  
@@ -269,7 +276,7 @@ index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd456
 +            if (value < 1 || value > depth) {
 +                throw std::invalid_argument("recurrent_depth must be an integer from 1 to " + std::to_string(depth));
 +            }
-+            // Persistent state files do not carry a depth tag.
++            // File compatibility identifies the loaded layout, not a per-request depth.
 +            if (value != depth && (!params.cache_disk_path.empty() || !params.slot_save_path.empty())) {
 +                throw std::invalid_argument("recurrent_depth switching requires disk and slot persistence to be disabled");
 +            }
@@ -279,7 +286,7 @@ index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd456
          const auto & prompt = data.at("prompt");
          // TODO: this log can become very long, put it behind a flag or think about a more compact format
          //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
-@@ -5451,6 +5480,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5451,6 +5482,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                      meta->logit_bias_eog,
                      data);
  
@@ -287,7 +294,7 @@ index 224986edb1779f41caf91ddbd1263edf31e7a0ff..52ca10f6bb75cc0f3c3b2704415dd456
              task.apply_chat_session(chat_session);
  
              task.id_slot = json_value(data, "id_slot", -1);
-@@ -5783,6 +5813,12 @@ static json get_res_props(const server_context_meta & meta, const common_params
+@@ -5783,6 +5815,12 @@ static json get_res_props(const server_context_meta & meta, const common_params
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
      };
  
@@ -327,7 +334,7 @@ index e111e983de6f86e8d1053b0d8b7d132828b559f4..8ec21f1100c472c5781c6c0068c182d3
      // add((new field_num("t_max_prompt_ms", params.t_max_prompt_ms))
  
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index e0054266d276e9fe75135b33285119177a0602ff..7a31ace43a5a1baa0a2e9d1c00a6518bb75be076 100644
+index e0054266d276e9fe75135b33285119177a0602ff..cdf9f4cb032bddd0f094609d58834124aff94594 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -666,7 +666,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
@@ -373,7 +380,7 @@ index e0054266d276e9fe75135b33285119177a0602ff..7a31ace43a5a1baa0a2e9d1c00a6518b
          if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
              SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
              continue;
-@@ -800,20 +805,20 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+@@ -800,26 +805,28 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
      return it_best;
  }
  
@@ -398,7 +405,15 @@ index e0054266d276e9fe75135b33285119177a0602ff..7a31ace43a5a1baa0a2e9d1c00a6518b
  
      if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
          server_prompt_cache_state state;
-@@ -998,6 +1003,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
+             state.prompt.lora = disk->lora;
++            // The disk key includes the virtual layer layout. Persistence fixes depth at model load.
++            state.prompt.n_loops = llama_model_n_loops(llama_get_model(ctx_tgt));
+             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+             states.push_back(std::move(state));
+             it_found = std::prev(states.cend());
+@@ -998,6 +1005,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                  continue;
              }
  
@@ -409,7 +424,7 @@ index e0054266d276e9fe75135b33285119177a0602ff..7a31ace43a5a1baa0a2e9d1c00a6518b
              // the task would clear this slot, its state cannot be reused with another lora config
              if (lora_should_clear_cache(slot.prompt->lora, lora)) {
                  SLT_TRC(slot, "%s", " - skipping, other lora config\n");
-@@ -1059,7 +1068,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
+@@ -1059,7 +1070,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
  
      // the checks above only tell if the outgoing state is worth saving
      // the cache can still hold a better start for this task, so ask it
